@@ -76,7 +76,6 @@ async def post_handler(client, message):
       await wait.edit_text("Post topilmadi yoki kanalga a'zo emas.")
       return
 
-    # Agar post albom (bir nechta rasm/video) bo'lsa — hammasini olamiz
     if msg.media_group_id:
       group_msgs = await user.get_media_group(chat_id, msg_id)
       media_items = []
@@ -90,46 +89,57 @@ async def post_handler(client, message):
         cap = album_caption if idx == 0 else ""
         if m.photo:
           path = await user.download_media(
-              m.photo, file_name=os.path.join(temp_dir, f"img_{idx}")
+              m.photo, file_name=os.path.join(temp_dir, f"img_{idx}.jpg")
           )
-          if path:
+          if path and os.path.exists(path):
             media_items.append(InputMediaPhoto(path, caption=cap))
         elif m.video:
           path = await user.download_media(
-              m.video, file_name=os.path.join(temp_dir, f"vid_{idx}")
+              m.video, file_name=os.path.join(temp_dir, f"vid_{idx}.mp4")
           )
-          if path:
+          if path and os.path.exists(path):
             media_items.append(InputMediaVideo(path, caption=cap))
         elif m.document:
           path = await user.download_media(
-              m.document, file_name=os.path.join(temp_dir, f"doc_{idx}")
+              m.document, file_name=os.path.join(temp_dir, f"doc_{idx}_")
           )
-          if path:
+          if path and os.path.exists(path):
             media_items.append(InputMediaDocument(path, caption=cap))
 
       if media_items:
-        # Telegram media_group 10 tagacha faylni bir safarda yuboradi
         for i in range(0, len(media_items), 10):
-          await client.send_media_group(message.chat.id, media_items[i : i + 10])
+          chunk = media_items[i : i + 10]
+          try:
+            await client.send_media_group(message.chat.id, chunk)
+          except Exception:
+            for item in chunk:
+              await client.send_document(
+                  message.chat.id, item.media, caption=item.caption or ""
+              )
         await wait.delete()
         return
 
-    # Agar oddiy bitta post bo'lsa
     caption = msg.caption or ""
 
     if msg.photo:
       path = await user.download_media(
-          msg.photo, file_name=os.path.join(temp_dir, "photo")
+          msg.photo, file_name=os.path.join(temp_dir, "photo.jpg")
       )
-      await client.send_photo(message.chat.id, path, caption=caption)
+      try:
+        await client.send_photo(message.chat.id, path, caption=caption)
+      except Exception:
+        await client.send_document(message.chat.id, path, caption=caption)
     elif msg.video:
       path = await user.download_media(
-          msg.video, file_name=os.path.join(temp_dir, "video")
+          msg.video, file_name=os.path.join(temp_dir, "video.mp4")
       )
-      await client.send_video(message.chat.id, path, caption=caption)
+      try:
+        await client.send_video(message.chat.id, path, caption=caption)
+      except Exception:
+        await client.send_document(message.chat.id, path, caption=caption)
     elif msg.document:
       path = await user.download_media(
-          msg.document, file_name=os.path.join(temp_dir, "file")
+          msg.document, file_name=os.path.join(temp_dir, "file_")
       )
       await client.send_document(message.chat.id, path, caption=caption)
     elif msg.text:
