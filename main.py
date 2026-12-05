@@ -2,268 +2,336 @@ import asyncio
 import os
 import re
 import threading
-import logging
-
 from flask import Flask
 from pyrogram import Client, filters
 from pyrogram.errors import (
     ChannelPrivate,
     FloodWait,
     MsgIdInvalid,
-    PeerIdInvalid
+    PasswordHashInvalid,
+    PeerIdInvalid,
+    PhoneCodeExpired,
+    PhoneCodeInvalid,
+    PhoneNumberInvalid,
+    SessionPasswordNeeded,
 )
 from pyrogram.types import Message
-
-
-# ==============================
-# SOZLAMALAR
-# ==============================
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s"
-)
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-SESSION_STRING = os.environ["SESSION_STRING"]
+SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()
 
+# Faqat sizning akkauntingiz login qila olishi uchun (birinchi /login bosgan odam admin bo'ladi)
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "0")) or None
 
-# ==============================
-# TELEGRAM CLIENTLAR
-# ==============================
-
-user_client = Client(
-    "user_session",
-    api_id=API_ID,
-    api_hash=API_HASH,
-    session_string=SESSION_STRING,
-    in_memory=True
-)
+user_client: Client | None = None
+login_states: dict[int, dict] = {}
 
 bot_client = Client(
-    "bot_session",
+    "tg_bot_session",
     api_id=API_ID,
     api_hash=API_HASH,
     bot_token=BOT_TOKEN,
-    in_memory=True
+    in_memory=True,
 )
 
-
-# ==============================
-# LINKNI TEKSHIRISH
-# ==============================
-
-PRIVATE_LINK_PATTERN = re.compile(
-    r"https?://t\.me/c/(\d+)/(\d+)"
-)
+PRIVATE_LINK_PATTERN = re.compile(r"https?://t\.me/c/(\d+)/(\d+)")
 
 
-def parse_private_link(text):
-    match = PRIVATE_LINK_PATTERN.search(text.strip())
-
-    if not match:
-        return None
-
-    channel_id = int("-100" + match.group(1))
-    message_id = int(match.group(2))
-
-    return channel_id, message_id
+def parse_private_link(text: str):
+  match = PRIVATE_LINK_PATTERN.search(text.strip())
+  if not match:
+    return None
+  return int(f"-100{match.group(1)}"), int(match.group(2))
 
 
-# ==============================
-# START BUYRUG'I
-# ==============================
+async def init_user_client(session_str: str):
+  global user_client
+  if user_client:
+    try:
+      await user_client.stop()
+    except Exception:
+      pass
+  client = Client(
+      "tg_user_session",
+      api_id=API_ID,
+      api_hash=API_HASH,
+      session_string=session_str,
+      in_memory=True,
+  )
+  await client.start()
+  user_client = client
 
-@bot_client.on_message(filters.command("start"))
+
+@bot_client.on_message(filters.private & filters.command("start"))
 async def start_cmd(client: Client, message: Message):
+  global ADMIN_ID
+  if ADMIN_ID is None:
+    ADMIN_ID = message.from_user.id
 
+  if message.from_user.id != ADMIN_ID:
+    await message.reply_text("⛔ Bu bot shaxsiy foydalanish uchun.")
+    return
+
+  if user_client:
     await message.reply_text(
-        "👋 Assalomu alaykum!\n\n"
-        "Yopiq kanaldagi rasm yoki video postining "
-        "silkasini yuboring.\n\n"
-        "📌 Misol:\n"
+        "✅ **Akkaunt ulangan!**\n\n"
+        "Yopiq kanal post silkasini yuboring:\n"
         "`https://t.me/c/1234567890/45`\n\n"
-        "⚠️ Faqat kirish huquqingiz bor "
-        "va ulashishga ruxsat berilgan postlar uchun."
+        "Boshqa akkaunt ulash uchun /login buyrug'ini bosing."
+    )
+  else:
+    await message.reply_text(
+        "👋 **Salom!**\n\n"
+        "Yopiq kanallardan rasm/video olish uchun avval Telegram akkauntingizni ulang.\n"
+        "Boshlash uchun 👉 /login buyrug'ini yuboring."
     )
 
 
-# ==============================
-# LINKNI QABUL QILISH
-# ==============================
+@bot_client.on_message(filters.private & filters.command("login"))
+async def login_cmd(client: Client, message: Message):
+  global ADMIN_ID
+  if ADMIN_ID is None:
+    ADMIN_ID = message.from_user.id
+
+  if message.from_user.id != ADMIN_ID:
+    await message.reply_text("⛔ Sizda ruxsat yo'q.")
+    return
+
+  login_states[message.from_user.id] = {"step": "phone"}
+  await message.reply_text(
+      "📱 **1-qadam:** Telegram akkauntingiz telefon raqamini xalqaro formatda yuboring:\n"
+      "Masalan: `+998901234567`\n\n"
+      "Bekor qilish uchun /cancel yuboring."
+  )
+
+
+@bot_client.on_message(filters.private & filters.command("cancel"))
+async def cancel_cmd(client: Client, message: Message):
+  state = login_states.pop(message.from_user.id, None)
+  if state and state.get("client"):
+    try:
+      await state["client"].disconnect()
+    except Exception:
+      pass
+  await message.reply_text("❌ Jarayon bekor qilindi.")
+
 
 @bot_client.on_message(filters.private & filters.text)
-async def handle_link(client: Client, message: Message):
+async def handle_messages(client: Client, message: Message):
+  global ADMIN_ID, user_client
+  user_id = message.from_user.id
 
-    parsed = parse_private_link(message.text)
+  if ADMIN_ID is None:
+    ADMIN_ID = user_id
+  if user_id != ADMIN_ID:
+    return
 
-    if not parsed:
-        await message.reply_text(
-            "⚠️ Noto'g'ri link!\n\n"
-            "Yopiq kanal postining to'g'ri "
-            "silkasini yuboring."
+  text = message.text.strip()
+
+  # --- 1. LOGIN JARAYONI ---
+  if user_id in login_states:
+    state = login_states[user_id]
+    step = state["step"]
+
+    if step == "phone":
+      phone = text.replace(" ", "")
+      status = await message.reply_text("⏳ Telegram'ga kod yuborilmoqda...")
+      temp_client = Client(
+          f"login_{user_id}",
+          api_id=API_ID,
+          api_hash=API_HASH,
+          in_memory=True,
+      )
+      try:
+        await temp_client.connect()
+        sent_code = await temp_client.send_code(phone)
+        state["client"] = temp_client
+        state["phone"] = phone
+        state["phone_code_hash"] = sent_code.phone_code_hash
+        state["step"] = "code"
+        await status.edit_text(
+            "📩 **2-qadam:** Telegram'ga kelgan tasdiqlash kodini yuboring.\n\n"
+            "⚠️ **Muhim:** Telegram kodni bloklab qo'ymasligi uchun raqamlar orasiga "
+            "**probel** qo'yib yozing! Masalan: `1 2 3 4 5`"
         )
+      except PhoneNumberInvalid:
+        await temp_client.disconnect()
+        await status.edit_text("❌ Telefon raqami noto'g'ri. Qaytadan `+998...` shaklida yuboring:")
+      except Exception as e:
+        await temp_client.disconnect()
+        login_states.pop(user_id, None)
+        await status.edit_text(f"❌ Xatolik: {e}\nQayta urinish uchun /login bosing.")
+      return
+
+    elif step == "code":
+      code = re.sub(r"\D", "", text)
+      if not code:
+        await message.reply_text("⚠️ Kod faqat raqamlardan iborat bo'lishi kerak (masalan: `1 2 3 4 5`).")
         return
 
-    chat_id, message_id = parsed
+      temp_client: Client = state["client"]
+      status = await message.reply_text("⏳ Kod tekshirilmoqda...")
+      try:
+        await temp_client.sign_in(
+            phone_number=state["phone"],
+            phone_code_hash=state["phone_code_hash"],
+            phone_code=code,
+        )
+        new_session = await temp_client.export_session_string()
+        await temp_client.send_message(
+            "me",
+            "🔐 **Yangi SESSION_STRING (Render uchun zaxira):**\n\n"
+            f"`{new_session}`",
+        )
+        await temp_client.disconnect()
+        await init_user_client(new_session)
+        login_states.pop(user_id, None)
+        await status.edit_text(
+            "✅ **Muvaffaqiyatli ulandi!**\n\n"
+            "Endi yopiq kanal post silkasini yuborishingiz mumkin.\n"
+            "💡 Zaxira `SESSION_STRING` Telegram'dagi **Saved Messages** ga yuborildi."
+        )
+      except SessionPasswordNeeded:
+        state["step"] = "password"
+        await status.edit_text(
+            "🔑 **3-qadam:** Akkauntingizda 2-bosqichli tekshiruv (bulutli parol) yoqilgan.\n"
+            "Iltimos, parolingizni yuboring:"
+        )
+      except (PhoneCodeInvalid, PhoneCodeExpired):
+        await status.edit_text("❌ Kod noto'g'ri yoki eskirgan. Qayta boshlash uchun /login bosing.")
+        await temp_client.disconnect()
+        login_states.pop(user_id, None)
+      except Exception as e:
+        await status.edit_text(f"❌ Xatolik: {e}")
+        await temp_client.disconnect()
+        login_states.pop(user_id, None)
+      return
 
-    status = await message.reply_text(
-        "⏳ Post tekshirilmoqda..."
+    elif step == "password":
+      temp_client: Client = state["client"]
+      status = await message.reply_text("⏳ Parol tekshirilmoqda...")
+      try:
+        await temp_client.check_password(text)
+        new_session = await temp_client.export_session_string()
+        await temp_client.send_message(
+            "me",
+            "🔐 **Yangi SESSION_STRING (Render uchun zaxira):**\n\n"
+            f"`{new_session}`",
+        )
+        await temp_client.disconnect()
+        await init_user_client(new_session)
+        login_states.pop(user_id, None)
+        await status.edit_text(
+            "✅ **Muvaffaqiyatli ulandi!**\n\n"
+            "Endi yopiq kanal post silkasini yuborishingiz mumkin.\n"
+            "💡 Zaxira `SESSION_STRING` Telegram'dagi **Saved Messages** ga yuborildi."
+        )
+      except PasswordHashInvalid:
+        await status.edit_text("❌ Parol noto'g'ri! Qaytadan yuboring:")
+      except Exception as e:
+        await status.edit_text(f"❌ Xatolik: {e}")
+        await temp_client.disconnect()
+        login_states.pop(user_id, None)
+      return
+
+  # --- 2. SILKA ORQALI MEDIA OLISH ---
+  if not user_client:
+    await message.reply_text(
+        "⚠️ Hali Telegram akkaunt ulanmagan.\n"
+        "Avval /login buyrug'i orqali akkauntingizni ulang."
     )
+    return
 
-    file_path = None
+  parsed = parse_private_link(text)
+  if not parsed:
+    await message.reply_text(
+        "⚠️ Yopiq kanal postining to'g'ri silkasini yuboring:\n"
+        "`https://t.me/c/1234567890/45`"
+    )
+    return
 
-    try:
-        # Postni olish
-        msg = await user_client.get_messages(
-            chat_id,
-            message_id
-        )
+  chat_id, message_id = parsed
+  status = await message.reply_text("⏳ Post tekshirilmoqda...")
+  file_path = None
 
-        if not msg or not getattr(msg, "id", None):
-            await status.edit_text(
-                "❌ Post topilmadi yoki unga kirish huquqi yo'q."
-            )
-            return
+  try:
+    msg = await user_client.get_messages(chat_id, message_id)
 
-        # Media tekshirish
-        if not (msg.photo or msg.video):
-            await status.edit_text(
-                "⚠️ Bu postda rasm yoki video yo'q."
-            )
-            return
+    if not msg or msg.empty:
+      await status.edit_text("❌ Xabar topilmadi yoki ulangan akkaunt bu yopiq kanalga a'zo emas.")
+      return
 
-        # Yuklab olish
-        await status.edit_text(
-            "⬇️ Media yuklab olinmoqda..."
-        )
+    if not (msg.photo or msg.video):
+      await status.edit_text("⚠️ Bu postda rasm yoki video topilmadi.")
+      return
 
-        file_path = await msg.download()
+    await status.edit_text("⬇️ Yuklab olinmoqda...")
+    file_path = await msg.download()
 
-        if not file_path or not os.path.exists(file_path):
-            await status.edit_text(
-                "❌ Yuklab olish amalga oshmadi."
-            )
-            return
+    if not file_path or not os.path.exists(file_path):
+      await status.edit_text("❌ Faylni yuklab olishda xatolik bo'ldi.")
+      return
 
-        # Caption
-        caption = msg.caption or ""
+    await status.edit_text("⬆️ Yuborilmoqda...")
+    caption = msg.caption.markdown if msg.caption else ""
 
-        # Bot orqali yuborish
-        await status.edit_text(
-            "⬆️ Media yuborilmoqda..."
-        )
+    if msg.photo:
+      await bot_client.send_photo(message.chat.id, file_path, caption=caption)
+    elif msg.video:
+      await bot_client.send_video(
+          message.chat.id,
+          file_path,
+          caption=caption,
+          supports_streaming=True,
+      )
 
-        if msg.photo:
-            await bot_client.send_photo(
-                chat_id=message.chat.id,
-                photo=file_path,
-                caption=caption
-            )
+    await status.delete()
 
-        elif msg.video:
-            await bot_client.send_video(
-                chat_id=message.chat.id,
-                video=file_path,
-                caption=caption,
-                supports_streaming=True
-            )
+  except ChannelPrivate:
+    await status.edit_text("❌ Bu yopiq kanal. Ulangan akkaunt kanalga a'zo emas.")
+  except (PeerIdInvalid, MsgIdInvalid):
+    await status.edit_text("❌ Kanal yoki xabar silkasida xatolik bor yoki post o'chirilgan.")
+  except FloodWait as e:
+    await status.edit_text(f"⏳ Telegram vaqtinchalik cheklov qo'ydi. {e.value} soniyadan keyin urinib ko'ring.")
+  except Exception as e:
+    await status.edit_text(f"❌ Xatolik: {e}")
 
-        await status.delete()
-
-    except ChannelPrivate:
-        await status.edit_text(
-            "❌ Ulangan akkaunt bu kanalga a'zo emas "
-            "yoki kirish huquqiga ega emas."
-        )
-
-    except (PeerIdInvalid, MsgIdInvalid):
-        await status.edit_text(
-            "❌ Kanal yoki post ID noto'g'ri."
-        )
-
-    except FloodWait as e:
-        await status.edit_text(
-            f"⏳ Telegram cheklovi. "
-            f"{e.value} soniyadan keyin urinib ko'ring."
-        )
-
-    except Exception as e:
-        logging.exception("Media bilan ishlashda xatolik")
-
-        await status.edit_text(
-            f"❌ Xatolik yuz berdi: {str(e)[:800]}"
-        )
-
-    finally:
-        if file_path and os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except OSError:
-                logging.warning("Vaqtinchalik fayl o'chirilmadi")
+  finally:
+    if file_path and os.path.exists(file_path):
+      try:
+        os.remove(file_path)
+      except OSError:
+        pass
 
 
-# ==============================
-# FLASK WEB SERVER
-# ==============================
-
+# --- RENDER UCHUN VEB SERVER ---
 app = Flask(__name__)
 
 
 @app.route("/")
 def home():
-    return "Telegram Bot is Running! ✅"
-
-
-@app.route("/health")
-def health():
-    return "OK", 200
+  return "Bot is running!"
 
 
 def run_flask():
-    port = int(os.environ.get("PORT", 10000))
+  port = int(os.environ.get("PORT", 10000))
+  app.run(host="0.0.0.0", port=port)
 
-    app.run(
-        host="0.0.0.0",
-        port=port,
-        debug=False,
-        use_reloader=False
-    )
-
-
-# ==============================
-# ASOSIY ISHGA TUSHIRISH
-# ==============================
 
 async def main():
-
-    threading.Thread(
-        target=run_flask,
-        daemon=True
-    ).start()
-
+  threading.Thread(target=run_flask, daemon=True).start()
+  if SESSION_STRING:
     try:
-        logging.info("User akkaunt ulanmoqda...")
-
-        await user_client.start()
-
-        logging.info("Bot ulanmoqda...")
-
-        await bot_client.start()
-
-        logging.info("✅ BOT MUVAFFAQIYATLI ISHGA TUSHDI!")
-
-        await asyncio.Event().wait()
-
-    finally:
-        if bot_client.is_connected:
-            await bot_client.stop()
-
-        if user_client.is_connected:
-            await user_client.stop()
+      await init_user_client(SESSION_STRING)
+      print("SESSION_STRING orqali akkaunt ulandi.")
+    except Exception as e:
+      print(f"SESSION_STRING ulanishida xato: {e}")
+  await bot_client.start()
+  print("Bot ishga tushdi...")
+  await asyncio.Event().wait()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+  asyncio.run(main())
