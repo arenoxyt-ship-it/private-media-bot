@@ -17,12 +17,15 @@ from pyrogram.errors import (
 )
 from pyrogram.types import Message
 
+# Python 3.10+ / 3.12+ da Pyrogram uchun event loop'ni majburiy o'rnatish
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
+
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()
 
-# Faqat sizning akkauntingiz login qila olishi uchun (birinchi /login bosgan odam admin bo'ladi)
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0")) or None
 
 user_client: Client | None = None
@@ -130,7 +133,6 @@ async def handle_messages(client: Client, message: Message):
 
   text = message.text.strip()
 
-  # --- 1. LOGIN JARAYONI ---
   if user_id in login_states:
     state = login_states[user_id]
     step = state["step"]
@@ -236,7 +238,6 @@ async def handle_messages(client: Client, message: Message):
         login_states.pop(user_id, None)
       return
 
-  # --- 2. SILKA ORQALI MEDIA OLISH ---
   if not user_client:
     await message.reply_text(
         "⚠️ Hali Telegram akkaunt ulanmagan.\n"
@@ -306,7 +307,6 @@ async def handle_messages(client: Client, message: Message):
         pass
 
 
-# --- RENDER UCHUN VEB SERVER ---
 app = Flask(__name__)
 
 
@@ -334,4 +334,4 @@ async def main():
 
 
 if __name__ == "__main__":
-  asyncio.run(main())
+  loop.run_until_complete(main())
