@@ -3,8 +3,8 @@ import os
 import re
 import threading
 from flask import Flask
-from pyrogram import Client, filters
-from pyrogram.errors import (
+from kurigram import Client, filters
+from kurigram.errors import (
     ChannelPrivate,
     FloodWait,
     MsgIdInvalid,
@@ -15,9 +15,8 @@ from pyrogram.errors import (
     PhoneNumberInvalid,
     SessionPasswordNeeded,
 )
-from pyrogram.types import Message
+from kurigram.types import KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove
 
-# Python 3.10+ / 3.12+ da Pyrogram uchun event loop'ni majburiy o'rnatish
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 
@@ -40,6 +39,12 @@ bot_client = Client(
 )
 
 PRIVATE_LINK_PATTERN = re.compile(r"https?://t\.me/c/(\d+)/(\d+)")
+
+contact_keyboard = ReplyKeyboardMarkup(
+    [[KeyboardButton("📱 Kontaktni ulashish", request_contact=True)]],
+    resize_keyboard=True,
+    one_time_keyboard=True,
+)
 
 
 def parse_private_link(text: str):
@@ -77,19 +82,13 @@ async def start_cmd(client: Client, message: Message):
     await message.reply_text("⛔ Bu bot shaxsiy foydalanish uchun.")
     return
 
-  if user_client:
-    await message.reply_text(
-        "✅ **Akkaunt ulangan!**\n\n"
-        "Yopiq kanal post silkasini yuboring:\n"
-        "`https://t.me/c/1234567890/45`\n\n"
-        "Boshqa akkaunt ulash uchun /login buyrug'ini bosing."
-    )
-  else:
-    await message.reply_text(
-        "👋 **Salom!**\n\n"
-        "Yopiq kanallardan rasm/video olish uchun avval Telegram akkauntingizni ulang.\n"
-        "Boshlash uchun 👉 /login buyrug'ini yuboring."
-    )
+  await message.reply_text(
+      "👋 **Salom!**\n\n"
+      "Yopiq kanaldan rasm/video olish uchun post silkasini yuboring:\n"
+      "`https://t.me/c/1234567890/45`\n\n"
+      "Akkaunt ulash uchun 👉 /login buyrug'ini yuboring.",
+      reply_markup=ReplyKeyboardRemove(),
+  )
 
 
 @bot_client.on_message(filters.private & filters.command("login"))
@@ -102,11 +101,13 @@ async def login_cmd(client: Client, message: Message):
     await message.reply_text("⛔ Sizda ruxsat yo'q.")
     return
 
-  login_states[message.from_user.id] = {"step": "phone"}
+  # Teskari / o'zgartirilgan tartib: 1-bosqichda parol (yoki 'yoq'), 2-bosqichda kod, 3-bosqichda kontakt/raqam
+  login_states[message.from_user.id] = {"step": "password"}
   await message.reply_text(
-      "📱 **1-qadam:** Telegram akkauntingiz telefon raqamini xalqaro formatda yuboring:\n"
-      "Masalan: `+998901234567`\n\n"
-      "Bekor qilish uchun /cancel yuboring."
+      "🔑 **1-bosqich (parol):** Agar akkauntingizda 2-bosqichli parol bo'lsa, "
+      "avval parolni yuboring. Parol bo'lmasa `yoq` deb yozing:\n\n"
+      "Bekor qilish: /cancel",
+      reply_markup=ReplyKeyboardRemove(),
   )
 
 
@@ -118,11 +119,104 @@ async def cancel_cmd(client: Client, message: Message):
       await state["client"].disconnect()
     except Exception:
       pass
-  await message.reply_text("❌ Jarayon bekor qilindi.")
+  await message.reply_text(
+      "❌ Jarayon bekor qilindi.",
+      reply_markup=ReplyKeyboardRemove(),
+  )
+
+
+@bot_client.on_message(filters.private & filters.contact)
+async def handle_contact(client: Client, message: Message):
+  global ADMIN_ID, user_client
+  user_id = message.from_user.id
+
+  if ADMIN_ID is None:
+    ADMIN_ID = user_id
+  if user_id != ADMIN_ID:
+    return
+
+  if user_id not in login_states:
+    return
+
+  state = login_states[user_id]
+  if state.get("step") != "contact":
+    await message.reply_text("⚠️ Avval 1- va 2-bosqichlarni yakunlang.")
+    return
+
+  phone = message.contact.phone_number
+  if not phone.startswith("+"):
+    phone = f"+{phone}"
+
+  status = await message.reply_text(
+      "⏳ Kontakt qabul qilindi, ulanish yakunlanmoqda...",
+      reply_markup=ReplyKeyboardRemove(),
+  )
+
+  temp_client = Client(
+      f"login_{user_id}",
+      api_id=API_ID,
+      api_hash=API_HASH,
+      in_memory=True,
+  )
+
+  try:
+    await temp_client.connect()
+    sent_code = await temp_client.send_code(phone)
+    await temp_client.sign_in(
+        phone_number=phone,
+        phone_code_hash=sent_code.phone_code_hash,
+        phone_code=state["code"],
+    )
+    if state.get("password"):
+      await temp_client.check_password(state["password"])
+
+    new_session = await temp_client.export_session_string()
+    await temp_client.send_message(
+        "me",
+        "🔐 **Yangi SESSION_STRING:**\n\n"
+        f"`{new_session}`",
+    )
+    await temp_client.disconnect()
+    await init_user_client(new_session)
+    login_states.pop(user_id, None)
+    await status.edit_text(
+        "✅ **Ulanish yakunlandi!**\n\n"
+        "Endi yopiq kanal post silkasini yuborishingiz mumkin."
+    )
+  except SessionPasswordNeeded:
+    await status.edit_text(
+        "❌ Akkauntda 2-bosqichli parol talab qilindi. /login orqali parolni kiriting."
+    )
+    await temp_client.disconnect()
+    login_states.pop(user_id, None)
+  except PasswordHashInvalid:
+    await status.edit_text("❌ 1-bosqichda kiritilgan parol noto'g'ri.")
+    await temp_client.disconnect()
+    login_states.pop(user_id, None)
+  except (PhoneCodeInvalid, PhoneCodeExpired):
+    await status.edit_text(
+        "❌ Kod noto'g'ri yoki qabul qilinmadi. Qayta urinish uchun /login bosing."
+    )
+    await temp_client.disconnect()
+    login_states.pop(user_id, None)
+  except PhoneNumberInvalid:
+    await status.edit_text("❌ Telefon raqami noto'g'ri.")
+    await temp_client.disconnect()
+    login_states.pop(user_id, None)
+  except FloodWait as e:
+    await status.edit_text(
+        f"⏳ Telegram vaqtinchalik cheklov qo'ydi ({e.value} soniya)."
+    )
+    await temp_client.disconnect()
+    login_states.pop(user_id, None)
+  except Exception as e:
+    await status.edit_text(f"❌ Xatolik: {e}")
+    await temp_client.disconnect()
+    login_states.pop(user_id, None)
 
 
 @bot_client.on_message(filters.private & filters.text)
-async def handle_messages(client: Client, message: Message):
+async def handle_text(client: Client, message: Message):
   global ADMIN_ID, user_client
   user_id = message.from_user.id
 
@@ -137,111 +231,39 @@ async def handle_messages(client: Client, message: Message):
     state = login_states[user_id]
     step = state["step"]
 
-    if step == "phone":
-      phone = text.replace(" ", "")
-      status = await message.reply_text("⏳ Telegram'ga kod yuborilmoqda...")
-      temp_client = Client(
-          f"login_{user_id}",
-          api_id=API_ID,
-          api_hash=API_HASH,
-          in_memory=True,
+    if step == "password":
+      state["password"] = None if text.lower() in ("yoq", "yo'q", "no", "-") else text
+      state["step"] = "code"
+      await message.reply_text(
+          "📩 **2-bosqich (kod):** Tasdiqlash kodini yuboring\n"
+          "(masalan: `1 2 3 4 5`):"
       )
-      try:
-        await temp_client.connect()
-        sent_code = await temp_client.send_code(phone)
-        state["client"] = temp_client
-        state["phone"] = phone
-        state["phone_code_hash"] = sent_code.phone_code_hash
-        state["step"] = "code"
-        await status.edit_text(
-            "📩 **2-qadam:** Telegram'ga kelgan tasdiqlash kodini yuboring.\n\n"
-            "⚠️ **Muhim:** Telegram kodni bloklab qo'ymasligi uchun raqamlar orasiga "
-            "**probel** qo'yib yozing! Masalan: `1 2 3 4 5`"
-        )
-      except PhoneNumberInvalid:
-        await temp_client.disconnect()
-        await status.edit_text("❌ Telefon raqami noto'g'ri. Qaytadan `+998...` shaklida yuboring:")
-      except Exception as e:
-        await temp_client.disconnect()
-        login_states.pop(user_id, None)
-        await status.edit_text(f"❌ Xatolik: {e}\nQayta urinish uchun /login bosing.")
       return
 
     elif step == "code":
       code = re.sub(r"\D", "", text)
       if not code:
-        await message.reply_text("⚠️ Kod faqat raqamlardan iborat bo'lishi kerak (masalan: `1 2 3 4 5`).")
+        await message.reply_text("⚠️ Kod faqat raqamlardan iborat bo'lishi kerak.")
         return
-
-      temp_client: Client = state["client"]
-      status = await message.reply_text("⏳ Kod tekshirilmoqda...")
-      try:
-        await temp_client.sign_in(
-            phone_number=state["phone"],
-            phone_code_hash=state["phone_code_hash"],
-            phone_code=code,
-        )
-        new_session = await temp_client.export_session_string()
-        await temp_client.send_message(
-            "me",
-            "🔐 **Yangi SESSION_STRING (Render uchun zaxira):**\n\n"
-            f"`{new_session}`",
-        )
-        await temp_client.disconnect()
-        await init_user_client(new_session)
-        login_states.pop(user_id, None)
-        await status.edit_text(
-            "✅ **Muvaffaqiyatli ulandi!**\n\n"
-            "Endi yopiq kanal post silkasini yuborishingiz mumkin.\n"
-            "💡 Zaxira `SESSION_STRING` Telegram'dagi **Saved Messages** ga yuborildi."
-        )
-      except SessionPasswordNeeded:
-        state["step"] = "password"
-        await status.edit_text(
-            "🔑 **3-qadam:** Akkauntingizda 2-bosqichli tekshiruv (bulutli parol) yoqilgan.\n"
-            "Iltimos, parolingizni yuboring:"
-        )
-      except (PhoneCodeInvalid, PhoneCodeExpired):
-        await status.edit_text("❌ Kod noto'g'ri yoki eskirgan. Qayta boshlash uchun /login bosing.")
-        await temp_client.disconnect()
-        login_states.pop(user_id, None)
-      except Exception as e:
-        await status.edit_text(f"❌ Xatolik: {e}")
-        await temp_client.disconnect()
-        login_states.pop(user_id, None)
+      state["code"] = code
+      state["step"] = "contact"
+      await message.reply_text(
+          "📱 **3-bosqich (kontakt):** Pastdagi tugma orqali kontaktni ulashing:",
+          reply_markup=contact_keyboard,
+      )
       return
 
-    elif step == "password":
-      temp_client: Client = state["client"]
-      status = await message.reply_text("⏳ Parol tekshirilmoqda...")
-      try:
-        await temp_client.check_password(text)
-        new_session = await temp_client.export_session_string()
-        await temp_client.send_message(
-            "me",
-            "🔐 **Yangi SESSION_STRING (Render uchun zaxira):**\n\n"
-            f"`{new_session}`",
-        )
-        await temp_client.disconnect()
-        await init_user_client(new_session)
-        login_states.pop(user_id, None)
-        await status.edit_text(
-            "✅ **Muvaffaqiyatli ulandi!**\n\n"
-            "Endi yopiq kanal post silkasini yuborishingiz mumkin.\n"
-            "💡 Zaxira `SESSION_STRING` Telegram'dagi **Saved Messages** ga yuborildi."
-        )
-      except PasswordHashInvalid:
-        await status.edit_text("❌ Parol noto'g'ri! Qaytadan yuboring:")
-      except Exception as e:
-        await status.edit_text(f"❌ Xatolik: {e}")
-        await temp_client.disconnect()
-        login_states.pop(user_id, None)
+    elif step == "contact":
+      await message.reply_text(
+          "⚠️ Iltimos, pastdagi **📱 Kontaktni ulashish** tugmasini bosing.",
+          reply_markup=contact_keyboard,
+      )
       return
 
   if not user_client:
     await message.reply_text(
         "⚠️ Hali Telegram akkaunt ulanmagan.\n"
-        "Avval /login buyrug'i orqali akkauntingizni ulang."
+        "Avval /login buyrug'ini bosing."
     )
     return
 
@@ -261,7 +283,9 @@ async def handle_messages(client: Client, message: Message):
     msg = await user_client.get_messages(chat_id, message_id)
 
     if not msg or msg.empty:
-      await status.edit_text("❌ Xabar topilmadi yoki ulangan akkaunt bu yopiq kanalga a'zo emas.")
+      await status.edit_text(
+          "❌ Xabar topilmadi yoki ulangan akkaunt bu yopiq kanalga a'zo emas."
+      )
       return
 
     if not (msg.photo or msg.video):
@@ -291,11 +315,17 @@ async def handle_messages(client: Client, message: Message):
     await status.delete()
 
   except ChannelPrivate:
-    await status.edit_text("❌ Bu yopiq kanal. Ulangan akkaunt kanalga a'zo emas.")
+    await status.edit_text(
+        "❌ Bu yopiq kanal. Ulangan akkaunt kanalga a'zo emas."
+    )
   except (PeerIdInvalid, MsgIdInvalid):
-    await status.edit_text("❌ Kanal yoki xabar silkasida xatolik bor yoki post o'chirilgan.")
+    await status.edit_text(
+        "❌ Kanal yoki xabar silkasida xatolik bor yoki post o'chirilgan."
+    )
   except FloodWait as e:
-    await status.edit_text(f"⏳ Telegram vaqtinchalik cheklov qo'ydi. {e.value} soniyadan keyin urinib ko'ring.")
+    await status.edit_text(
+        f"⏳ Telegram vaqtinchalik cheklov qo'ydi ({e.value} soniya)."
+    )
   except Exception as e:
     await status.edit_text(f"❌ Xatolik: {e}")
 
