@@ -5,13 +5,12 @@ import threading
 from flask import Flask
 from pyrogram import Client, filters
 
-# Render uchun oddiy web server (port band bo'lmasligi uchun)
 web_app = Flask(__name__)
 
 
 @web_app.route("/")
 def home():
-  return "Bot is running!"
+  return "OK"
 
 
 def run_web():
@@ -24,18 +23,16 @@ API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 SESSION_STRING = os.environ["SESSION_STRING"]
 
-# Yopiq kanallardagi postlarni o'qish uchun userbot (SESSION_STRING orqali)
-user_client = Client(
-    "user_worker",
+user = Client(
+    "user_session",
     api_id=API_ID,
     api_hash=API_HASH,
     session_string=SESSION_STRING,
     in_memory=True,
 )
 
-# Foydalanuvchi bilan gaplashadigan bot
-bot_client = Client(
-    "bot_worker",
+bot = Client(
+    "bot_session",
     api_id=API_ID,
     api_hash=API_HASH,
     bot_token=BOT_TOKEN,
@@ -43,86 +40,72 @@ bot_client = Client(
 )
 
 
-def parse_tg_link(text: str):
-  # https://t.me/c/1234567890/45 -> (-1001234567890, 45)
-  m_private = re.search(r"https?://t\.me/c/(\d+)/(\d+)", text)
-  if m_private:
-    chat_id = int("-100" + m_private.group(1))
-    msg_id = int(m_private.group(2))
-    return chat_id, msg_id
+def parse_link(text: str):
+  m_priv = re.search(r"https?://t\.me/c/(\d+)/(\d+)", text)
+  if m_priv:
+    return int("-100" + m_priv.group(1)), int(m_priv.group(2))
 
-  # https://t.me/channel_name/45 -> ("channel_name", 45)
-  m_public = re.search(r"https?://t\.me/([A-Za-z0-9_]+)/(\d+)", text)
-  if m_public and m_public.group(1) != "c":
-    return m_public.group(1), int(m_public.group(2))
+  m_pub = re.search(r"https?://t\.me/([A-Za-z0-9_]+)/(\d+)", text)
+  if m_pub and m_pub.group(1) != "c":
+    return m_pub.group(1), int(m_pub.group(2))
 
   return None, None
 
 
-@bot_client.on_message(filters.command("start") & filters.private)
-async def start_cmd(client, message):
-  await message.reply_text(
-      "Salom! Yopiq yoki oddiy kanaldagi post havolasini yuboring "
-      "(masalan: `https://t.me/c/1234567890/12`). Men rasm/videoni olib, "
-      "sizga yuboraman."
-  )
+@bot.on_message(filters.command("start") & filters.private)
+async def start_handler(client, message):
+  await message.reply_text("Post havolasini yuboring (masalan: https://t.me/c/.../123)")
 
 
-@bot_client.on_message(filters.text & filters.private)
-async def handle_link(client, message):
-  chat_id, msg_id = parse_tg_link(message.text.strip())
+@bot.on_message(filters.text & filters.private)
+async def post_handler(client, message):
+  chat_id, msg_id = parse_link(message.text.strip())
   if not chat_id or not msg_id:
-    await message.reply_text(
-        "To'g'ri Telegram post havolasini yuboring (`https://t.me/c/.../...` "
-        "yoki `https://t.me/kanal/...`)."
-    )
+    await message.reply_text("Havola noto'g'ri. https://t.me/c/.../... ko'rinishida yuboring.")
     return
 
-  status_msg = await message.reply_text("Yuklanmoqda, biroz kuting...")
-  temp_path = None
+  wait = await message.reply_text("Yuborilmoqda...")
+  file_path = None
 
   try:
-    msg = await user_client.get_messages(chat_id, msg_id)
+    msg = await user.get_messages(chat_id, msg_id)
     if not msg or msg.empty:
-      await status_msg.edit_text(
-          "Xabar topilmadi yoki akkaunt shu kanalga a'zo emas."
-      )
+      await wait.edit_text("Post topilmadi yoki kanalga kirish huquqi yo'q.")
       return
 
     caption = msg.caption or ""
 
     if msg.photo:
-      temp_path = await user_client.download_media(msg.photo)
-      await client.send_photo(message.chat.id, temp_path, caption=caption)
+      file_path = await user.download_media(msg.photo)
+      await client.send_photo(message.chat.id, file_path, caption=caption)
     elif msg.video:
-      temp_path = await user_client.download_media(msg.video)
-      await client.send_video(message.chat.id, temp_path, caption=caption)
+      file_path = await user.download_media(msg.video)
+      await client.send_video(message.chat.id, file_path, caption=caption)
     elif msg.document:
-      temp_path = await user_client.download_media(msg.document)
-      await client.send_document(message.chat.id, temp_path, caption=caption)
+      file_path = await user.download_media(msg.document)
+      await client.send_document(message.chat.id, file_path, caption=caption)
     elif msg.text:
       await client.send_message(message.chat.id, msg.text)
     else:
-      await status_msg.edit_text("Bu turdagi xabar qo'llab-quvvatlanmaydi.")
+      await wait.edit_text("Bu post turi qo'llab-quvvatlanmaydi.")
       return
 
-    await status_msg.delete()
+    await wait.delete()
 
   except Exception as e:
-    await status_msg.edit_text(f"Xatolik yuz berdi: `{e}`")
+    await wait.edit_text(f"Xato: {e}")
   finally:
-    if temp_path and os.path.exists(temp_path):
+    if file_path and os.path.exists(file_path):
       try:
-        os.remove(temp_path)
+        os.remove(file_path)
       except OSError:
         pass
 
 
 async def main():
   threading.Thread(target=run_web, daemon=True).start()
-  await user_client.start()
-  await bot_client.start()
-  print("Userbot va Bot ishga tushdi!")
+  await user.start()
+  await bot.start()
   await asyncio.Event().wait()
 
 
