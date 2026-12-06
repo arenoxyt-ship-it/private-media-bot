@@ -6,7 +6,6 @@ import tempfile
 import threading
 from flask import Flask
 from pyrogram import Client, filters
-from pyrogram.types import InputMediaDocument, InputMediaPhoto, InputMediaVideo
 
 web_app = Flask(__name__)
 
@@ -55,20 +54,60 @@ def parse_link(text: str):
   return None, None
 
 
+async def send_item(client, chat_id, msg, temp_dir, idx, caption=""):
+  if msg.photo:
+    path = await user.download_media(
+        msg.photo, file_name=os.path.join(temp_dir, f"photo_{idx}.jpg")
+    )
+    if path and os.path.exists(path):
+      try:
+        await client.send_photo(chat_id, path, caption=caption)
+      except Exception:
+        await client.send_document(chat_id, path, caption=caption)
+    return True
+
+  if msg.video:
+    path = await user.download_media(
+        msg.video, file_name=os.path.join(temp_dir, f"video_{idx}.mp4")
+    )
+    if path and os.path.exists(path):
+      try:
+        await client.send_video(chat_id, path, caption=caption)
+      except Exception:
+        await client.send_document(chat_id, path, caption=caption)
+    return True
+
+  if msg.document:
+    orig_name = getattr(msg.document, "file_name", None) or f"file_{idx}.bin"
+    safe_name = os.path.basename(orig_name)
+    path = await user.download_media(
+        msg.document, file_name=os.path.join(temp_dir, f"{idx}_{safe_name}")
+    )
+    if path and os.path.exists(path):
+      await client.send_document(chat_id, path, caption=caption)
+    return True
+
+  if msg.text:
+    await client.send_message(chat_id, msg.text)
+    return True
+
+  return False
+
+
 @bot.on_message(filters.command("start") & filters.private)
-async def start_handler(client, message):
+async def start_cmd(client, message):
   await message.reply_text("Assalomu alaykum! Post havolasini yuboring.")
 
 
 @bot.on_message(filters.text & filters.private & ~filters.command("start"))
-async def post_handler(client, message):
+async def handle_post(client, message):
   chat_id, msg_id = parse_link(message.text.strip())
   if not chat_id or not msg_id:
     await message.reply_text("Havola noto'g'ri. Post havolasini yuboring.")
     return
 
   wait = await message.reply_text("Yuklanmoqda...")
-  temp_dir = tempfile.mkdtemp(prefix="tg_media_")
+  temp_dir = tempfile.mkdtemp(prefix="tg_post_")
 
   try:
     msg = await user.get_messages(chat_id, msg_id)
@@ -78,73 +117,30 @@ async def post_handler(client, message):
 
     if msg.media_group_id:
       group_msgs = await user.get_media_group(chat_id, msg_id)
-      media_items = []
       album_caption = ""
-
       for m in group_msgs:
-        if m.caption and not album_caption:
+        if m.caption:
           album_caption = m.caption
+          break
 
+      sent_any = False
       for idx, m in enumerate(group_msgs):
         cap = album_caption if idx == 0 else ""
-        if m.photo:
-          path = await user.download_media(
-              m.photo, file_name=os.path.join(temp_dir, f"img_{idx}.jpg")
-          )
-          if path and os.path.exists(path):
-            media_items.append(InputMediaPhoto(path, caption=cap))
-        elif m.video:
-          path = await user.download_media(
-              m.video, file_name=os.path.join(temp_dir, f"vid_{idx}.mp4")
-          )
-          if path and os.path.exists(path):
-            media_items.append(InputMediaVideo(path, caption=cap))
-        elif m.document:
-          path = await user.download_media(
-              m.document, file_name=os.path.join(temp_dir, f"doc_{idx}_")
-          )
-          if path and os.path.exists(path):
-            media_items.append(InputMediaDocument(path, caption=cap))
+        ok = await send_item(client, message.chat.id, m, temp_dir, idx, cap)
+        if ok:
+          sent_any = True
 
-      if media_items:
-        for i in range(0, len(media_items), 10):
-          chunk = media_items[i : i + 10]
-          try:
-            await client.send_media_group(message.chat.id, chunk)
-          except Exception:
-            for item in chunk:
-              await client.send_document(
-                  message.chat.id, item.media, caption=item.caption or ""
-              )
-        await wait.delete()
+      if not sent_any:
+        await wait.edit_text("Albom media fayllari qo'llab-quvvatlanmaydi.")
         return
 
-    caption = msg.caption or ""
+      await wait.delete()
+      return
 
-    if msg.photo:
-      path = await user.download_media(
-          msg.photo, file_name=os.path.join(temp_dir, "photo.jpg")
-      )
-      try:
-        await client.send_photo(message.chat.id, path, caption=caption)
-      except Exception:
-        await client.send_document(message.chat.id, path, caption=caption)
-    elif msg.video:
-      path = await user.download_media(
-          msg.video, file_name=os.path.join(temp_dir, "video.mp4")
-      )
-      try:
-        await client.send_video(message.chat.id, path, caption=caption)
-      except Exception:
-        await client.send_document(message.chat.id, path, caption=caption)
-    elif msg.document:
-      path = await user.download_media(
-          msg.document, file_name=os.path.join(temp_dir, "file_")
-      )
-      await client.send_document(message.chat.id, path, caption=caption)
-    elif msg.text:
-      await client.send_message(message.chat.id, msg.text)
-    else:
+    ok = await send_item(
+        client, message.chat.id, msg, temp_dir, 0, msg.caption or ""
+    )
+    if not ok:
       await wait.edit_text("Bu post turi qo'llab-quvvatlanmaydi.")
       return
 
@@ -160,6 +156,7 @@ async def main():
   threading.Thread(target=run_web, daemon=True).start()
   await user.start()
   await bot.start()
+  print("BOT_IS_RUNNING")
   await asyncio.Event().wait()
 
 
