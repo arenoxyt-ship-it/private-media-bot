@@ -1,7 +1,7 @@
 
-import asyncio
 import os
 import re
+import asyncio
 import shutil
 import tempfile
 import threading
@@ -10,29 +10,54 @@ import logging
 from urllib.parse import urlparse
 from flask import Flask
 from pyrogram import Client, filters
+from pyrogram.types import InputMediaPhoto, InputMediaVideo
 
-logging.basicConfig(level=logging.INFO)
+# =========================
+# LOGGING
+# =========================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s"
+)
+
 logger = logging.getLogger(__name__)
+
+# =========================
+# FLASK SERVER
+# =========================
 
 web_app = Flask(__name__)
 
 
 @web_app.route("/")
 def home():
-    return "OK"
+    return "BOT IS ALIVE"
 
 
 def run_web():
     port = int(os.environ.get("PORT", 10000))
-    web_app.run(host="0.0.0.0", port=port)
+
+    web_app.run(
+        host="0.0.0.0",
+        port=port,
+        use_reloader=False
+    )
 
 
-# API ma'lumotlari
+# =========================
+# ENVIRONMENT
+# =========================
+
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 SESSION_STRING = os.environ["SESSION_STRING"]
 
+
+# =========================
+# TELEGRAM CLIENTS
+# =========================
 
 user = Client(
     "user_worker",
@@ -50,88 +75,122 @@ bot = Client(
     in_memory=True
 )
 
+# =========================
+# LINK PARSER
+# =========================
 
-# Telegram post havolasini aniqlash
-def parse_link(text: str):
+def parse_link(text):
+
     if not text:
         return None, None
 
-    pattern = r'(?:(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/[^\s<>]+)'
+    pattern = (
+        r'(?:(?:https?://)?(?:www\.)?'
+        r'(?:t\.me|telegram\.me)/[^\s<>]+)'
+    )
 
-    links = re.findall(pattern, text)
+    match = re.search(pattern, text)
 
-    if not links:
+    if not match:
         return None, None
 
-    for link in links:
-        link = link.rstrip(".,!?;:)]]}")
+    link = match.group(0).rstrip(
+        ".,!?;:)]}"
+    )
 
-        if not link.startswith("http"):
-            link = "https://" + link
+    if not link.startswith("http"):
+        link = "https://" + link
 
-        try:
-            parsed = urlparse(link)
-            parts = [
-                p for p in parsed.path.split("/")
-                if p
-            ]
+    try:
+        parsed = urlparse(link)
 
-            # t.me/c/CHANNEL_ID/MESSAGE_ID
-            if len(parts) >= 3 and parts[0] == "c":
-                channel_id = parts[1]
-                message_id = parts[2]
+        if parsed.hostname not in (
+            "t.me",
+            "www.t.me",
+            "telegram.me",
+            "www.telegram.me"
+        ):
+            return None, None
 
-                if channel_id.isdigit() and message_id.isdigit():
-                    return int("-100" + channel_id), int(message_id)
+        parts = [
+            part for part in parsed.path.split("/")
+            if part
+        ]
 
-            # t.me/s/USERNAME/MESSAGE_ID
-            if len(parts) >= 3 and parts[0] == "s":
-                username = parts[1]
-                message_id = parts[2]
+        # Private channel:
+        # t.me/c/123456789/100
 
-                if message_id.isdigit():
-                    return username, int(message_id)
+        if len(parts) >= 3 and parts[0] == "c":
 
-            # t.me/USERNAME/MESSAGE_ID
-            if len(parts) >= 2:
-                username = parts[0]
-                message_id = parts[1]
+            channel = parts[1]
+            message_id = parts[2]
 
-                if (
-                    username.lower() not in ("c", "s")
-                    and message_id.isdigit()
-                ):
-                    return username, int(message_id)
+            if channel.isdigit() and message_id.isdigit():
+                return int("-100" + channel), int(message_id)
 
-        except Exception as e:
-            logger.error("Link parsing error: %s", e)
+        # Public channel:
+        # t.me/channel/100
+        # t.me/s/channel/100
+
+        if len(parts) >= 3 and parts[0] == "s":
+
+            channel = parts[1]
+            message_id = parts[2]
+
+            if message_id.isdigit():
+                return channel, int(message_id)
+
+        if len(parts) >= 2:
+
+            channel = parts[0]
+            message_id = parts[1]
+
+            if (
+                channel not in ("c", "s")
+                and message_id.isdigit()
+            ):
+                return channel, int(message_id)
+
+    except Exception:
+        logger.exception("Link parsing failed")
 
     return None, None
 
 
-# Media yuborish
-async def send_item(client, chat_id, msg, temp_dir, idx, caption=""):
+# =========================
+# MEDIA SENDER
+# =========================
+
+async def send_item(
+    client,
+    chat_id,
+    msg,
+    temp_dir,
+    index,
+    caption=""
+):
 
     try:
+
         if msg.photo:
-            filename = os.path.join(
-                temp_dir, f"photo_{idx}.jpg"
-            )
+            extension = ".jpg"
 
         elif msg.video:
-            filename = os.path.join(
-                temp_dir, f"video_{idx}.mp4"
-            )
+            extension = ".mp4"
 
         elif msg.document:
-            original = getattr(
-                msg.document, "file_name", None
-            ) or f"file_{idx}.bin"
-
-            filename = os.path.join(
-                temp_dir,
-                f"{idx}_{os.path.basename(original)}"
+            original = (
+                getattr(msg.document, "file_name", None)
+                or f"document_{index}.bin"
             )
+
+            extension = os.path.splitext(original)[1] or ".bin"
+
+        elif msg.audio:
+            extension = ".mp3"
+
+        elif msg.animation:
+            extension = ".mp4"
 
         else:
             if msg.text:
@@ -143,15 +202,21 @@ async def send_item(client, chat_id, msg, temp_dir, idx, caption=""):
 
             return False
 
+        filename = os.path.join(
+            temp_dir,
+            f"media_{index}{extension}"
+        )
+
         path = await user.download_media(
             msg,
             file_name=filename
         )
 
-        if not path or not os.path.exists(path):
+        if not path or not os.path.isfile(path):
             return False
 
         if msg.photo:
+
             await client.send_photo(
                 chat_id,
                 path,
@@ -159,6 +224,7 @@ async def send_item(client, chat_id, msg, temp_dir, idx, caption=""):
             )
 
         elif msg.video:
+
             await client.send_video(
                 chat_id,
                 path,
@@ -166,7 +232,24 @@ async def send_item(client, chat_id, msg, temp_dir, idx, caption=""):
             )
 
         elif msg.document:
+
             await client.send_document(
+                chat_id,
+                path,
+                caption=caption
+            )
+
+        elif msg.audio:
+
+            await client.send_audio(
+                chat_id,
+                path,
+                caption=caption
+            )
+
+        elif msg.animation:
+
+            await client.send_animation(
                 chat_id,
                 path,
                 caption=caption
@@ -174,16 +257,21 @@ async def send_item(client, chat_id, msg, temp_dir, idx, caption=""):
 
         return True
 
-    except Exception as e:
-        logger.error("Media sending error: %s", e)
+    except Exception:
+        logger.exception("Media sending failed")
         raise
 
 
-# START
+# =========================
+# START COMMAND
+# =========================
+
 @bot.on_message(
-    filters.command("start") & filters.private
+    filters.private
+    & filters.command("start")
+    & filters.incoming
 )
-async def start_cmd(client, message):
+async def start_command(client, message):
 
     await message.reply_text(
         "Assalomu alaykum! 👋\n\n"
@@ -193,21 +281,40 @@ async def start_cmd(client, message):
     )
 
 
-# POST QABUL QILISH
+# =========================
+# POST HANDLER
+# =========================
+
 @bot.on_message(
-    filters.text & filters.private & ~filters.command("start")
+    filters.private
+    & filters.text
+    & filters.incoming
+    & ~filters.command("start")
 )
 async def handle_post(client, message):
 
-    chat_id, msg_id = parse_link(
-        message.text.strip()
-    )
+    # Bot yuborgan xabarlarni o'tkazib yuborish
+    if not message.from_user:
+        return
 
+    if message.from_user.is_bot:
+        return
+
+    # Faqat havolani tekshirish
+    chat_id, msg_id = parse_link(message.text)
+
+    # Havola bo'lmasa, qayta-qayta javob bermaslik
     if chat_id is None or msg_id is None:
-        await message.reply_text(
-            "❌ Havola aniqlanmadi.\n\n"
-            "Telegram post havolasini yuboring."
-        )
+
+        if re.search(
+            r'(?:t\.me|telegram\.me)/',
+            message.text
+        ):
+            await message.reply_text(
+                "❌ Havola noto'g'ri.\n"
+                "Telegram post havolasini tekshiring."
+            )
+
         return
 
     wait = await message.reply_text(
@@ -215,10 +322,11 @@ async def handle_post(client, message):
     )
 
     temp_dir = tempfile.mkdtemp(
-        prefix="tg_post_"
+        prefix="telegram_post_"
     )
 
     try:
+
         # Postni olish
         msg = await user.get_messages(
             chat_id,
@@ -226,52 +334,58 @@ async def handle_post(client, message):
         )
 
         if not msg or msg.empty:
+
             await wait.edit_text(
-                "❌ Post topilmadi.\n"
-                "Kanalga kirish huquqingizni tekshiring."
+                "❌ Post topilmadi.\n\n"
+                "Kanalga kirish huquqini tekshiring."
             )
             return
 
-        # Albom bo'lsa
+        # =====================
+        # ALBUM
+        # =====================
+
         if msg.media_group_id:
 
-            group_msgs = await user.get_media_group(
+            group = await user.get_media_group(
                 chat_id,
                 msg_id
             )
 
-            album_caption = next(
+            if not group:
+
+                await wait.edit_text(
+                    "❌ Albom topilmadi."
+                )
+                return
+
+            caption = next(
                 (
-                    m.caption
-                    for m in group_msgs
-                    if m.caption
+                    item.caption
+                    for item in group
+                    if item.caption
                 ),
                 ""
             )
 
-            sent_any = False
+            sent = False
 
-            for idx, item in enumerate(group_msgs):
-
-                caption = (
-                    album_caption
-                    if idx == 0
-                    else ""
-                )
+            for index, item in enumerate(group):
 
                 result = await send_item(
                     client,
                     message.chat.id,
                     item,
                     temp_dir,
-                    idx,
-                    caption
+                    index,
+                    caption if index == 0 else ""
                 )
 
                 if result:
-                    sent_any = True
+                    sent = True
 
-            if not sent_any:
+            if not sent:
+
                 await wait.edit_text(
                     "❌ Albomni yuborib bo'lmadi."
                 )
@@ -280,7 +394,10 @@ async def handle_post(client, message):
             await wait.delete()
             return
 
-        # Oddiy post
+        # =====================
+        # SINGLE POST
+        # =====================
+
         result = await send_item(
             client,
             message.chat.id,
@@ -291,35 +408,40 @@ async def handle_post(client, message):
         )
 
         if not result:
+
             await wait.edit_text(
-                "❌ Bu post turini yuborib bo'lmadi."
+                "❌ Bu post turi qo'llab-quvvatlanmaydi."
             )
             return
 
         await wait.delete()
 
-    except Exception as e:
+    except Exception as error:
 
-        logger.exception("Post processing error")
-
-        error_text = str(e)[:700]
+        logger.exception("Post error")
 
         try:
+
             await wait.edit_text(
                 "❌ Xatolik yuz berdi:\n\n"
-                + error_text
+                + str(error)[:700]
             )
+
         except Exception:
             pass
 
     finally:
+
         shutil.rmtree(
             temp_dir,
             ignore_errors=True
         )
 
 
-# ISHGA TUSHIRISH
+# =========================
+# MAIN
+# =========================
+
 async def main():
 
     threading.Thread(
@@ -330,10 +452,12 @@ async def main():
     await user.start()
     await bot.start()
 
-    print("BOT IS RUNNING!")
+    print("USER CLIENT STARTED")
+    print("BOT STARTED SUCCESSFULLY")
 
     await asyncio.Event().wait()
 
 
 if __name__ == "__main__":
+
     asyncio.run(main())
